@@ -166,9 +166,16 @@ impl Tool for TextToSpeechTool {
         let model = opt_str_some(&args, "model")
             .or_else(|| settings.as_ref().and_then(|s| s.speech_model.clone()))
             .unwrap_or_else(|| self.default_model.clone());
-        let voice = opt_str_some(&args, "voice")
-            .or_else(|| settings.as_ref().and_then(|s| s.speech_voice.clone()))
-            .unwrap_or_else(|| self.default_voice.clone());
+        let picked = opt_str_some(&args, "voice")
+            .or_else(|| settings.as_ref().and_then(|s| s.speech_voice.clone()));
+        let voice = match picked {
+            Some(voice) => voice,
+            None => self
+                .llm
+                .default_voice(&model, &self.default_voice)
+                .await
+                .unwrap_or_else(|_| self.default_voice.clone()),
+        };
         let format = opt_str_some(&args, "format").unwrap_or_else(|| "mp3".to_string());
         let mut request = SpeechRequest::new(&model, &text, &voice).with_format(&format);
         if let Some(speed) = args.get("speed").and_then(Json::as_f64) {

@@ -32,6 +32,7 @@ use axum::routing::{any, post};
 use axum::{Json, Router};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use catalerum_core::audio::{SpeechRequest, TranscriptionRequest};
@@ -60,7 +61,7 @@ const SPEECH_CHUNK_BYTES: usize = 64 * 1024;
 /// A recording/result only bridges short mobile disconnects; it is not durable
 /// user storage and expires automatically from Valkey.
 const TRANSCRIPTION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-const TRANSCRIPTION_ID_HEADER: &str = "x-catalerum-transcription-id";
+pub(crate) const TRANSCRIPTION_ID_HEADER: &str = "x-catalerum-transcription-id";
 
 /// Mount the speech-to-text route and the synthesis WebSocket.
 pub fn router() -> Router<AppState> {
@@ -404,6 +405,9 @@ async fn handle_speech_socket(
     principal: catalerum_iam::Principal,
 ) {
     let (mut sink, mut stream) = socket.split();
+    // Default voice per model, looked up once per socket: the overlay sends one
+    // frame per paragraph.
+    let mut default_voices = HashMap::new();
     while let Some(Ok(msg)) = stream.next().await {
         let text = match msg {
             WsMessage::Text(t) => t.to_string(),
@@ -425,7 +429,7 @@ async fn handle_speech_socket(
             }
         };
         let id = frame.id;
-        match synthesize_speech(&state, &principal, frame).await {
+        match synthesize_speech(&state, &principal, frame, &mut default_voices).await {
             Ok((content_type, data)) => {
                 let start = SpeechFrame::SpeechStart { id, content_type };
                 if send_speech_frame(&mut sink, &start).await.is_err() {
@@ -474,11 +478,14 @@ async fn send_speech_frame(
 /// Validate one speak request and run it through the effective TTS model +
 /// voice (explicit override → per-user `speech_model`/`speech_voice` setting →
 /// the `[llm]` config defaults — the `text_to_speech` tool's exact resolution).
+/// The default voice gives way to one the model offers
+/// ([`catalerum_llm::OpenRouterClient::default_voice`]), kept in `default_voices`.
 /// Returns the reported content type + the complete audio bytes.
 async fn synthesize_speech(
     state: &AppState,
     principal: &catalerum_iam::Principal,
     frame: SpeakFrame,
+    default_voices: &mut HashMap<String, String>,
 ) -> Result<(String, Vec<u8>), String> {
     if frame.input.trim().is_empty() {
         return Err("empty speech input".to_string());
@@ -503,10 +510,25 @@ async fn synthesize_speech(
         .model
         .or_else(|| settings.as_ref().and_then(|s| s.speech_model.clone()))
         .unwrap_or_else(|| state.config().llm.speech_model.clone());
-    let voice = frame
+    let picked = frame
         .voice
-        .or_else(|| settings.as_ref().and_then(|s| s.speech_voice.clone()))
-        .unwrap_or_else(|| state.config().llm.speech_voice.clone());
+        .or_else(|| settings.as_ref().and_then(|s| s.speech_voice.clone()));
+    let voice = match picked.or_else(|| default_voices.get(&model).cloned()) {
+        Some(voice) => voice,
+        None => {
+            let configured = &state.config().llm.speech_voice;
+            match state.llm().default_voice(&model, configured).await {
+                Ok(voice) => {
+                    default_voices.insert(model.clone(), voice.clone());
+                    voice
+                }
+                Err(e) => {
+                    tracing::warn!(model = %model, error = %e, "voice lookup failed; using the configured voice");
+                    configured.clone()
+                }
+            }
+        }
+    };
     let mut request = SpeechRequest::new(&model, &frame.input, &voice).with_format(format);
     if let Some(speed) = frame.speed {
         request = request.with_speed(speed);

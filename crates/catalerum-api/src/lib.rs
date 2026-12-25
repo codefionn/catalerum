@@ -230,6 +230,9 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
             axum::http::header::AUTHORIZATION,
             axum::http::header::CONTENT_TYPE,
             axum::http::header::ACCEPT,
+            // The mic's retry id. A header missing here fails the browser's
+            // preflight, so the recording never reaches the API.
+            axum::http::HeaderName::from_static(routes::audio::TRANSCRIPTION_ID_HEADER),
         ])
 }
 
@@ -396,6 +399,41 @@ mod tests {
         // …and no query renders empty.
         assert_eq!(scrub_query_for_trace(None), "");
         assert_eq!(scrub_query_for_trace(Some("")), "");
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_admits_the_transcription_upload() {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/audio/transcriptions", axum::routing::post(|| async {}))
+            .layer(build_cors_layer(&Config::default()));
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("OPTIONS")
+                    .uri("/audio/transcriptions")
+                    .header("origin", "http://localhost:8080")
+                    .header("access-control-request-method", "POST")
+                    .header(
+                        "access-control-request-headers",
+                        "authorization,content-type,x-catalerum-transcription-id",
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let allowed = response.headers()["access-control-allow-headers"]
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase();
+        for header in [
+            "authorization",
+            "content-type",
+            "x-catalerum-transcription-id",
+        ] {
+            assert!(allowed.split(',').any(|h| h.trim() == header), "{allowed}");
+        }
     }
 
     #[test]

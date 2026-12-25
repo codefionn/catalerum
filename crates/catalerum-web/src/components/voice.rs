@@ -51,16 +51,14 @@ pub enum VoiceState {
     Paused,
 }
 
-/// Cap on how much of a reply is spoken. Above the server's own input cap so
-/// the clamp here (at a word boundary, with an ellipsis) is what the user
-/// hears, not a server rejection.
-const MAX_SPOKEN_CHARS: usize = 4000;
+/// The most text one synthesis request carries. TTS models cap their input, some
+/// at 1000 characters (StepFun's `stepaudio-3-tts`), and reject anything longer.
+const MAX_SPOKEN_CHARS: usize = 900;
 
 /// Extract the *spoken* text of a markdown reply: literal text and inline code
 /// pass through, block structure becomes pauses (newlines), fenced/indented
 /// code blocks are elided to "(code omitted)", math and images are skipped
-/// (an image's alt text still reads), and the result is clamped to
-/// [`MAX_SPOKEN_CHARS`] at a whitespace boundary. Pure — unit-testable off-wasm.
+/// (an image's alt text still reads). Pure — unit-testable off-wasm.
 pub fn speech_text(md: &str) -> String {
     let mut out = String::new();
     let mut in_code_block = false;
@@ -93,20 +91,46 @@ pub fn speech_text(md: &str) -> String {
             Event::Start(_) | Event::End(_) | Event::TaskListMarker(_) => {}
         }
     }
-    let out = out.trim().to_string();
-    if out.chars().count() <= MAX_SPOKEN_CHARS {
-        return out;
+    out.trim().to_string()
+}
+
+/// Queue `chunk` for synthesis. One whose spoken text is over
+/// [`MAX_SPOKEN_CHARS`] (a long list without sentence ends, say) goes out as
+/// several pieces of that spoken text, cut at a sentence end if there is one in
+/// the second half of the piece, else at whitespace, else mid-word.
+fn push_bounded(out: &mut Vec<String>, chunk: &str) {
+    let chunk = chunk.trim();
+    if chunk.is_empty() {
+        return;
     }
-    let mut cut = 0;
-    for (count, (idx, ch)) in out.char_indices().enumerate() {
-        if count >= MAX_SPOKEN_CHARS {
-            break;
-        }
-        if ch.is_whitespace() {
-            cut = idx;
-        }
+    let spoken = speech_text(chunk);
+    let mut rest = spoken.as_str();
+    if rest.chars().count() <= MAX_SPOKEN_CHARS {
+        out.push(chunk.to_string());
+        return;
     }
-    format!("{}…", out[..cut].trim_end())
+    while let Some((limit, _)) = rest.char_indices().nth(MAX_SPOKEN_CHARS) {
+        let window = &rest[..limit];
+        let sentence = window
+            .char_indices()
+            .rev()
+            .find(|(i, c)| {
+                *i >= limit / 2
+                    && matches!(c, '.' | '!' | '?' | '…' | '\n' | '。' | '！' | '？')
+                    && (*c == '\n'
+                        || !c.is_ascii()
+                        || rest[*i + 1..].starts_with(char::is_whitespace))
+            })
+            .map(|(i, c)| i + c.len_utf8());
+        let cut = sentence
+            .or_else(|| window.rfind(char::is_whitespace).filter(|&i| i > 0))
+            .unwrap_or(limit);
+        out.push(rest[..cut].trim().to_string());
+        rest = rest[cut..].trim_start();
+    }
+    if !rest.is_empty() {
+        out.push(rest.to_string());
+    }
 }
 
 /// A still-streaming paragraph is cut early once it holds this many complete
@@ -148,11 +172,8 @@ impl ParagraphSegmenter {
         // sentence boundaries: the head goes to synthesis while the model is
         // still writing the rest.
         while let Some(cut) = speech_cut(&self.buf) {
-            let head = self.buf[..cut].trim().to_string();
+            push_bounded(&mut out, &self.buf[..cut]);
             self.buf = self.buf[cut..].trim_start().to_string();
-            if !head.is_empty() {
-                out.push(head);
-            }
         }
         out
     }
@@ -201,15 +222,10 @@ fn split_spoken_chunks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text.trim();
     while let Some(cut) = speech_cut(rest) {
-        let head = rest[..cut].trim();
-        if !head.is_empty() {
-            out.push(head.to_string());
-        }
+        push_bounded(&mut out, &rest[..cut]);
         rest = rest[cut..].trim_start();
     }
-    if !rest.is_empty() {
-        out.push(rest.to_string());
-    }
+    push_bounded(&mut out, rest);
     out
 }
 
@@ -789,17 +805,32 @@ mod tests {
     }
 
     #[test]
-    fn speech_text_clamps_at_whitespace() {
+    fn long_chunks_are_split_for_the_tts_input_limit() {
+        let limit = |chunks: &[String]| {
+            chunks
+                .iter()
+                .all(|c| speech_text(c).chars().count() <= MAX_SPOKEN_CHARS)
+        };
+        // No sentence ends: cut between words, and nothing is dropped.
         let md = "word ".repeat(2000);
-        let text = speech_text(&md);
-        assert!(
-            text.chars().count() <= MAX_SPOKEN_CHARS + 1,
-            "{}",
-            text.len()
-        );
-        assert!(text.ends_with('…'), "{text}");
-        // Never cuts mid-word: the char before the ellipsis finishes "word".
-        assert!(text.trim_end_matches('…').ends_with("word"), "{text}");
+        let out = split_spoken_chunks(&md);
+        assert!(limit(&out));
+        assert_eq!(out.join(" "), md.trim());
+        // Three huge sentences form one early batch, which is split again.
+        let long = format!("{}end. ", "word ".repeat(100)).repeat(3);
+        let mut seg = ParagraphSegmenter::default();
+        let mut out = seg.push(&long);
+        out.extend(seg.flush());
+        assert!(limit(&out));
+        assert!(out[0].ends_with("end."), "{}", out[0]);
+        assert_eq!(out.join(" "), long.trim());
+        // Text without any whitespace, multi-byte: cut inside, never mid-char.
+        let out = split_spoken_chunks(&"語".repeat(2000));
+        assert!(limit(&out));
+        assert_eq!(out.concat(), "語".repeat(2000));
+        // Code is elided before measuring, so a long block stays one chunk.
+        let code = format!("```\n{}```", "let x = 1;\n".repeat(300));
+        assert_eq!(split_spoken_chunks(&code), vec![code]);
     }
 
     #[test]

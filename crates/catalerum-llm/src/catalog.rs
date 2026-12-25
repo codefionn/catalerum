@@ -146,4 +146,46 @@ impl OpenRouterClient {
         let resp = self.sdk()?.voices(model).await.map_err(map_sdk_error)?;
         Ok(resp.voices.into_iter().map(VoiceInfo::from).collect())
     }
+
+    /// The voice for `model` when the caller picked none: `configured` (the
+    /// `[llm].speech_voice` default) if the model offers it, else the model's
+    /// first voice. Voice ids are per model, so a default such as `alloy` fails on
+    /// every model outside OpenAI. A model that lists no voices keeps
+    /// `configured`.
+    pub async fn default_voice(&self, model: &str, configured: &str) -> Result<String> {
+        Ok(pick_default_voice(&self.voices(model).await?, configured))
+    }
+}
+
+fn pick_default_voice(voices: &[VoiceInfo], configured: &str) -> String {
+    match voices.first() {
+        Some(first) if voices.iter().all(|v| v.id != configured) => first.id.clone(),
+        _ => configured.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_voice_is_one_the_model_offers() {
+        let voices = |ids: &[&str]| -> Vec<VoiceInfo> {
+            ids.iter()
+                .map(|id| VoiceInfo {
+                    id: (*id).to_string(),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        assert_eq!(
+            pick_default_voice(&voices(&["echo", "alloy"]), "alloy"),
+            "alloy"
+        );
+        assert_eq!(
+            pick_default_voice(&voices(&["en_paul_sad", "en_paul_happy"]), "alloy"),
+            "en_paul_sad"
+        );
+        assert_eq!(pick_default_voice(&[], "alloy"), "alloy");
+    }
 }
