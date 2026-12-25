@@ -1079,6 +1079,7 @@ fn build_fetcher(cfg: &FetchConfig) -> anyhow::Result<Arc<dyn WebFetcher>> {
         fetcher = fetcher.with_firecrawl(FirecrawlFetcher::new(
             Some(cfg.firecrawl.base_url.as_str()),
             cfg.firecrawl.api_key.expose(),
+            cfg.timeout_secs,
             policy.clone(),
         )?);
     } else if matches!(default, BackendKind::Firecrawl) {

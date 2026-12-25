@@ -219,8 +219,11 @@ allow_private_hosts = false
 # user_agent = "Mozilla/5.0 (compatible; catalerum/0.1)"
 
 [fetch.firecrawl]
-# Self-hosted or cloud Firecrawl. Leave base_url empty for the cloud
-# (https://api.firecrawl.dev). Supply the key via the environment, not here:
+# Self-hosted or cloud Firecrawl, spoken over the v2 API (POST {base_url}/v2/scrape;
+# the cloud retired v1). Leave base_url empty for the cloud
+# (https://api.firecrawl.dev); a self-hosted base_url needs a v2-capable image.
+# Each scrape's Firecrawl timeout follows [fetch].timeout_secs (clamped 1–300 s).
+# Supply the key via the environment, not here:
 #   CATALERUM_FETCH__FIRECRAWL__API_KEY=fc-...
 base_url = ""
 api_key = ""

@@ -48,7 +48,9 @@ impl Default for FetchConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct FirecrawlConfig {
-    /// Base URL; empty uses the Firecrawl cloud (`https://api.firecrawl.dev`).
+    /// Base URL (without the `/v2` API prefix; one is tolerated); empty uses the
+    /// Firecrawl cloud (`https://api.firecrawl.dev`). The client speaks the v2
+    /// scrape API, so a self-hosted deployment must run a v2-capable image.
     pub base_url: String,
     /// API key (or any token a self-hosted deployment accepts).
     pub api_key: Secret,
