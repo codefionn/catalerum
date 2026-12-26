@@ -280,6 +280,19 @@ pub(super) async fn compress_recording(bytes: &[u8], speed: f32) -> Result<Vec<u
     pcm16_wav(&samples, buffer.sample_rate().round() as u32)
 }
 
+/// Append a transcript to the composer draft, separated by a space.
+pub(super) fn append_to_draft(draft: RwSignal<String>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    draft.update(|d| {
+        if !d.is_empty() && !d.ends_with(char::is_whitespace) {
+            d.push(' ');
+        }
+        d.push_str(text);
+    });
+}
+
 /// POST a recorded take for transcription, retrying transient failures with
 /// a short backoff. The recording only exists client-side — if the POST is
 /// given up, the utterance is gone and the user has to say it again — so a

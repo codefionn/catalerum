@@ -15,7 +15,9 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 
+use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
+use futures::future::{select, Either};
 use futures::{Stream, StreamExt};
 use gloo_timers::callback::Interval;
 use leptos::prelude::*;
@@ -31,9 +33,12 @@ use catalerum_markdown::{parse, Event, Tag, TagEnd};
 /// the playback/wake-lock sibling of the chat recorder's `StopClosure`.
 type KeptClosure = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 
-/// Where the hands-free loop currently is. One linear cycle:
-/// `Listening → Transcribing → Waiting → Speaking → Listening …`, with `Off`
-/// (overlay closed) and `Paused` (user-held) outside it.
+/// Where the hands-free loop currently is. One cycle:
+/// `Listening → Transcribing → Waiting ⇄ Speaking → Listening …`, with `Off`
+/// (overlay closed) and `Paused` (user-held) outside it. `Waiting ⇄ Speaking`
+/// alternates while a turn speaks an interim update and then works on. An
+/// interjection runs `Listening → Transcribing` in the middle of a reply and
+/// then returns to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceState {
     /// The overlay is closed.
@@ -42,8 +47,8 @@ pub enum VoiceState {
     Listening,
     /// The recorded take is at `/audio/transcriptions`.
     Transcribing,
-    /// The transcript was sent as a chat turn; the assistant is answering
-    /// (and, at the tail, its reply audio is being synthesized).
+    /// The transcript was sent as a chat turn; the assistant is thinking,
+    /// running tools, or having its next words synthesized — nothing sounds.
     Waiting,
     /// The reply audio is playing; tapping the orb skips it.
     Speaking,
@@ -361,6 +366,9 @@ pub struct SpeechPlayback {
     meter: Rc<RefCell<Option<Interval>>>,
     /// The kept-alive `onended` handler of the current source.
     onended: KeptClosure,
+    /// Playback is frozen mid-clip for an interjection ([`hold_speech`]); the
+    /// meter then leaves the orb level to the microphone.
+    held: Rc<Cell<bool>>,
 }
 
 impl SpeechPlayback {
@@ -368,9 +376,16 @@ impl SpeechPlayback {
     /// meter, close and drop the context. For overlay close / panel unmount.
     pub fn shutdown(&self) {
         stop_speech(self);
+        self.held.set(false);
         if let Some(ctx) = self.ctx.borrow_mut().take() {
             let _ = ctx.close();
         }
+    }
+
+    /// Whether a clip is loaded: sounding, or frozen by [`hold_speech`].
+    #[must_use]
+    pub fn has_clip(&self) -> bool {
+        self.source.borrow().is_some()
     }
 }
 
@@ -568,7 +583,11 @@ pub async fn play_speech(
     // (playback level swings quicker than speech onset detection needs).
     let bins = analyser.frequency_bin_count() as usize;
     let mut prev = 0f32;
+    let held = pb.held.clone();
     let meter = Interval::new(50, move || {
+        if held.get() {
+            return;
+        }
         let mut buf = vec![0u8; bins];
         analyser.get_byte_time_domain_data(&mut buf);
         let mut sum = 0f64;
@@ -595,6 +614,45 @@ pub fn stop_speech(pb: &SpeechPlayback) {
     pb.meter.borrow_mut().take();
 }
 
+/// Freeze playback where it is, so the mic can take an interjection without
+/// hearing the reply. Suspending the output context keeps the clip's position
+/// and holds back its `onended`, so [`release_speech`] continues mid-word.
+pub fn hold_speech(pb: &SpeechPlayback) {
+    pb.held.set(true);
+    if let Some(ctx) = pb.ctx.borrow().as_ref() {
+        let _ = ctx.suspend(); // returns a Promise; fire-and-forget
+    }
+}
+
+/// Undo [`hold_speech`] (idempotent). After a [`stop_speech`] this is also what
+/// lets the stopped clip's `onended` fire.
+pub fn release_speech(pb: &SpeechPlayback) {
+    if pb.held.replace(false) {
+        if let Some(Ok(resumed)) = pb.ctx.borrow().as_ref().map(|ctx| ctx.resume()) {
+            // Closing the overlay closes the context right after this, which
+            // rejects the promise. Await it so that isn't an unhandled error.
+            spawn_local(async move {
+                let _ = JsFuture::from(resumed).await;
+            });
+        }
+    }
+}
+
+/// Push the segmenter's unfinished tail to the speech pump, if one is fed. For
+/// the hard boundaries of the spoken stream (a tool call, an injected user
+/// message, a follow-up reply): the text before one never gets its blank line,
+/// and what follows must not fuse onto it mid-sentence.
+pub fn flush_speech_feed(
+    seg: &RefCell<ParagraphSegmenter>,
+    feed: &RefCell<Option<UnboundedSender<String>>>,
+) {
+    if let Some(tx) = feed.borrow().as_ref() {
+        for rest in seg.borrow_mut().flush() {
+            let _ = tx.unbounded_send(rest);
+        }
+    }
+}
+
 /// Map one waveform RMS reading to the orb's 0..1 level: gained so ordinary
 /// speech fills the range, with a decay envelope so the fall is smooth rather
 /// than flickery. Shared by the mic meter and the playback meter.
@@ -613,6 +671,12 @@ pub fn level_from_rms(rms: f64, prev: f32) -> f32 {
 pub fn VoiceOverlay(
     /// Where the loop is; also drives the state-styling classes.
     state: RwSignal<VoiceState>,
+    /// Whether the current take is an interjection into a running reply.
+    #[prop(into)]
+    interjecting: Signal<bool>,
+    /// Whether an interjection was sent but not yet picked up by the assistant.
+    #[prop(into)]
+    interjection_pending: Signal<bool>,
     /// The live 0..1 audio level (mic while listening, playback while speaking).
     level: RwSignal<f32>,
     /// The last utterance the mic transcribed.
@@ -625,6 +689,8 @@ pub fn VoiceOverlay(
     on_orb: UnsyncCallback<()>,
     /// Toggle pause/resume.
     on_toggle_pause: UnsyncCallback<()>,
+    /// Interject into the running reply, or cancel the interjection being taken.
+    on_interject: UnsyncCallback<()>,
 ) -> impl IntoView {
     // Escape closes, like every modal (the DialogHost convention).
     let esc = window_event_listener(leptos::ev::keydown, move |ev| {
@@ -643,8 +709,10 @@ pub fn VoiceOverlay(
 
     let status = move || match state.get() {
         VoiceState::Off => "",
+        VoiceState::Listening if interjecting.get() => "Go ahead, I'm listening…",
         VoiceState::Listening => "Listening…",
         VoiceState::Transcribing => "Heard you — transcribing…",
+        VoiceState::Waiting if interjection_pending.get() => "Thinking… I'll get to that next",
         VoiceState::Waiting => "Thinking…",
         VoiceState::Speaking => "Speaking — tap the orb to skip",
         VoiceState::Paused => "Paused",
@@ -687,15 +755,39 @@ pub fn VoiceOverlay(
             <Show when=move || error.with(Option::is_some) fallback=|| ().into_view()>
                 <div class="voice-error">{move || error.get().unwrap_or_default()}</div>
             </Show>
-            <button
-                type="button"
-                class="voice-pause"
-                on:click=move |_| on_toggle_pause.run(())
-            >
-                {move || {
-                    if state.get() == VoiceState::Paused { "Resume" } else { "Pause" }
-                }}
-            </button>
+            <div class="voice-controls">
+                <Show
+                    when=move || {
+                        interjecting.get()
+                            || matches!(state.get(), VoiceState::Waiting | VoiceState::Speaking)
+                    }
+                    fallback=|| ().into_view()
+                >
+                    <button
+                        type="button"
+                        class="voice-btn voice-interject"
+                        title=move || {
+                            if interjecting.get() {
+                                "Discard this and go back to the reply"
+                            } else {
+                                "Say something now. It joins after the assistant's current step"
+                            }
+                        }
+                        on:click=move |_| on_interject.run(())
+                    >
+                        {move || if interjecting.get() { "Cancel" } else { "Interject" }}
+                    </button>
+                </Show>
+                <button
+                    type="button"
+                    class="voice-btn voice-pause"
+                    on:click=move |_| on_toggle_pause.run(())
+                >
+                    {move || {
+                        if state.get() == VoiceState::Paused { "Resume" } else { "Pause" }
+                    }}
+                </button>
+            </div>
         </div>
     }
 }
@@ -740,20 +832,26 @@ pub(super) enum PipelineStep<T> {
 /// that signal fires; only then does the loop poll and prepare another block.
 /// Consequently a backlog can never synthesize block N+2 while N is still
 /// playing.
-pub(super) async fn pump_one_ahead<S, A, P, PFut, Start, StartFut>(
+///
+/// `on_idle` runs when a clip ends with no successor ready: the model is still
+/// thinking or running tools, or the next block is still being synthesized. It
+/// does not run between back-to-back clips or after the last one.
+pub(super) async fn pump_one_ahead<S, A, P, PFut, Start, StartFut, Idle>(
     mut blocks: S,
     mut prepare: P,
     mut start: Start,
+    mut on_idle: Idle,
 ) where
     S: Stream<Item = String> + Unpin,
     P: FnMut(String) -> PFut,
     PFut: Future<Output = PipelineStep<A>>,
     Start: FnMut(A) -> StartFut,
     StartFut: Future<Output = PipelineStep<oneshot::Receiver<()>>>,
+    Idle: FnMut(),
 {
     let mut playing: Option<oneshot::Receiver<()>> = None;
-    while let Some(block) = blocks.next().await {
-        let audio = match prepare(block).await {
+    while let Some(block) = watch_clip_end(blocks.next(), &mut playing, &mut on_idle).await {
+        let audio = match watch_clip_end(prepare(block), &mut playing, &mut on_idle).await {
             PipelineStep::Ready(audio) => audio,
             PipelineStep::Skip => continue,
             PipelineStep::Stop => break,
@@ -775,6 +873,24 @@ pub(super) async fn pump_one_ahead<S, A, P, PFut, Start, StartFut>(
     if let Some(current) = playing {
         let _ = current.await;
     }
+}
+
+/// Drive `work` to completion; if the sounding clip ends first, clear `playing`
+/// and call `on_idle` once.
+async fn watch_clip_end<F: Future>(
+    work: F,
+    playing: &mut Option<oneshot::Receiver<()>>,
+    on_idle: &mut impl FnMut(),
+) -> F::Output {
+    futures::pin_mut!(work);
+    if let Some(current) = playing.as_mut() {
+        if let Either::Left((out, _)) = select(work.as_mut(), current).await {
+            return out;
+        }
+        *playing = None;
+        on_idle();
+    }
+    work.await
 }
 
 #[cfg(test)]
@@ -957,6 +1073,63 @@ mod tests {
     }
 
     #[test]
+    fn speech_pipeline_reports_idle_after_an_interim_update() {
+        let events = Rc::new(RefCell::new(Vec::<String>::new()));
+        let endings = Rc::new(RefCell::new(VecDeque::<oneshot::Sender<()>>::new()));
+        let (tx, rx) = futures::channel::mpsc::unbounded::<String>();
+        let (start_events, idle_events) = (events.clone(), events.clone());
+        let start_endings = endings.clone();
+        let mut pool = LocalPool::new();
+        pool.spawner()
+            .spawn_local(pump_one_ahead(
+                rx,
+                |block| async move { PipelineStep::Ready(block) },
+                move |block| {
+                    start_events.borrow_mut().push(format!("play {block}"));
+                    let (tx, rx) = oneshot::channel();
+                    start_endings.borrow_mut().push_back(tx);
+                    async move { PipelineStep::Ready(rx) }
+                },
+                move || idle_events.borrow_mut().push("idle".to_string()),
+            ))
+            .unwrap();
+
+        // The interim update ends while a tool runs: thinking again, once.
+        tx.unbounded_send("interim".to_string()).unwrap();
+        pool.run_until_stalled();
+        assert_eq!(*events.borrow(), ["play interim"]);
+        endings.borrow_mut().pop_front().unwrap().send(()).unwrap();
+        pool.run_until_stalled();
+        assert_eq!(*events.borrow(), ["play interim", "idle"]);
+
+        // The answer then plays, and the end of the reply is not idle.
+        tx.unbounded_send("answer".to_string()).unwrap();
+        pool.run_until_stalled();
+        drop(tx);
+        pool.run_until_stalled();
+        endings.borrow_mut().pop_front().unwrap().send(()).unwrap();
+        pool.run_until_stalled();
+        assert_eq!(*events.borrow(), ["play interim", "idle", "play answer"]);
+    }
+
+    #[test]
+    fn flush_speech_feed_separates_replies() {
+        let seg = RefCell::new(ParagraphSegmenter::default());
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
+        let feed = RefCell::new(Some(tx));
+        assert!(seg.borrow_mut().push("All done.").is_empty());
+        flush_speech_feed(&seg, &feed);
+        assert!(seg.borrow_mut().push("Sure").is_empty());
+        flush_speech_feed(&seg, &feed);
+        feed.borrow_mut().take();
+        let mut got = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            got.push(chunk);
+        }
+        assert_eq!(got, ["All done.", "Sure"]);
+    }
+
+    #[test]
     fn speech_pipeline_prepares_exactly_one_clip_ahead() {
         let events = Rc::new(RefCell::new(Vec::<String>::new()));
         let endings = Rc::new(RefCell::new(VecDeque::<oneshot::Sender<()>>::new()));
@@ -979,6 +1152,7 @@ mod tests {
                     start_endings.borrow_mut().push_back(tx);
                     async move { PipelineStep::Ready(rx) }
                 },
+                || panic!("idle between back-to-back clips"),
             )
             .await;
             finished_after.set(true);

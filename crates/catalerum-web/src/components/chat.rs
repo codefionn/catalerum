@@ -147,6 +147,9 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
     let voice_level = RwSignal::new(0f32);
     let voice_heard = RwSignal::new(String::new());
     let voice_error = RwSignal::new(Option::<String>::None);
+    // True while the overlay's current take is an *interjection*: the mic runs
+    // in the middle of a reply, whose playback is held until the take is over.
+    let voice_interject = RwSignal::new(false);
     // Mic re-arm requests for the voice loop: a bump counter (not the state
     // signal) so every "listen again" re-runs the arming effect even when the
     // state already was `Listening`.
@@ -1259,15 +1262,7 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                             name,
                             arguments,
                         }) => {
-                            // A tool call is a hard boundary for the spoken
-                            // stream: the text before it never gets its blank
-                            // line, and the next round's text must not fuse
-                            // onto it mid-sentence.
-                            if let Some(tx) = voice_feed.borrow().as_ref() {
-                                for rest in voice_seg.borrow_mut().flush() {
-                                    let _ = tx.unbounded_send(rest);
-                                }
-                            }
+                            voice::flush_speech_feed(&voice_seg, &voice_feed);
                             // A tool started running: attach a live "running" card to
                             // this turn's line. App-authoring tools mount inline as
                             // the UI instead (the `Ui` arm below), so skip their cards.
@@ -1394,6 +1389,7 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                             if stopped || queued_sends.borrow().is_empty() {
                                 break;
                             }
+                            voice::flush_speech_feed(&voice_seg, &voice_feed);
                             finalize(cur_id);
                             cur_id = push_line(Role::Assistant, String::new(), true);
                         }
@@ -1443,6 +1439,7 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                                 }
                             });
                             if was_queued {
+                                voice::flush_speech_feed(&voice_seg, &voice_feed);
                                 // Everything the model says next follows the placed
                                 // message, so it belongs in a bubble BELOW the user
                                 // line: seal the current bubble (or drop it while
@@ -2177,6 +2174,9 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
     // Whether the current voice take's VAD actually heard speech — an
     // all-silence take skips the transcription POST and just re-listens.
     let voice_heard_flag: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    // Set by a cancelled interjection so `onstop` drops the take, whatever
+    // state the loop has moved on to by the time the event fires.
+    let rec_discard: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     // The voice overlay's playback engine + the per-request correlation for
     // its speech channel (stale replies are discarded by id; the socket cell
     // itself is declared up beside the segmenter, in `drive_turn`'s reach).
@@ -2239,8 +2239,31 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
     // counter re-triggers the arming effect even if the state already reads
     // `Listening`). `Copy` — captures only signals.
     let arm_listen = move || {
+        voice_interject.set(false);
         voice_state.set(VoiceState::Listening);
         voice_arm.update(|n| *n += 1);
+    };
+
+    // A voice take is over without a new reply to read. An ordinary take listens
+    // again. An interjection goes back to the reply it interrupted: playback
+    // continues where it was held. If that reply finished meanwhile, the turn-end
+    // effect below reacts to the state change, reads the tail, and re-arms.
+    let end_voice_take: UnsyncCallback<()> = {
+        let playback = playback.clone();
+        UnsyncCallback::new(move |(): ()| {
+            if !voice_interject.get_untracked() {
+                arm_listen();
+                return;
+            }
+            voice_interject.set(false);
+            voice_level.set(0.0);
+            voice::release_speech(&playback);
+            voice_state.set(if playback.has_clip() {
+                VoiceState::Speaking
+            } else {
+                VoiceState::Waiting
+            });
+        })
     };
 
     // Start the speech pump for a freshly sent voice turn (SOUL §7/§12): a
@@ -2266,6 +2289,7 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
             voice_muted.set(false);
             voice_seg.borrow_mut().reset();
             voice::stop_speech(&playback);
+            voice::release_speech(&playback);
             let (tx, rx) = unbounded::<String>();
             *voice_feed.borrow_mut() = Some(tx);
             pump_live.set(true);
@@ -2283,6 +2307,7 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                 let start_playback = playback.clone();
                 let start_gen = voice_gen.clone();
                 let start_muted = voice_muted.clone();
+                let idle_gen = voice_gen.clone();
                 voice::pump_one_ahead(
                     rx,
                     move |para| {
@@ -2318,6 +2343,14 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                         let voice_gen = start_gen.clone();
                         let voice_muted = start_muted.clone();
                         async move {
+                            // An interjection is being recorded: keep this clip
+                            // ready and start it once the mic is done.
+                            while voice_interject.get_untracked()
+                                && voice_gen.get() == gen
+                                && !voice_muted.get()
+                            {
+                                sleep_ms(100).await;
+                            }
                             if voice_gen.get() != gen || voice_muted.get() {
                                 return voice::PipelineStep::Stop;
                             }
@@ -2326,9 +2359,6 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                                 VoiceState::Waiting | VoiceState::Speaking
                             ) {
                                 return voice::PipelineStep::Stop;
-                            }
-                            if voice_state.get_untracked() != VoiceState::Speaking {
-                                voice_state.set(VoiceState::Speaking);
                             }
                             let (etx, erx) = oneshot::channel::<()>();
                             let etx = RefCell::new(Some(etx));
@@ -2339,7 +2369,19 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                             });
                             match voice::play_speech(&playback, bytes, voice_level, on_ended).await
                             {
-                                Ok(()) => voice::PipelineStep::Ready(erx),
+                                Ok(()) => {
+                                    // Skipped, paused, or closed mid-decode.
+                                    if voice_gen.get() == gen && voice_muted.get() {
+                                        voice::stop_speech(&playback);
+                                        return voice::PipelineStep::Stop;
+                                    }
+                                    // (An interjection begun mid-decode keeps
+                                    // its state; the held clip sounds after it.)
+                                    if voice_state.get_untracked() == VoiceState::Waiting {
+                                        voice_state.set(VoiceState::Speaking);
+                                    }
+                                    voice::PipelineStep::Ready(erx)
+                                }
                                 // An undecodable clip skips itself; keep reading.
                                 Err(e) => {
                                     voice_error.set(Some(e));
@@ -2348,9 +2390,21 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                             }
                         }
                     },
+                    // The spoken update is over but the turn is not: show the
+                    // assistant thinking until its next words are ready.
+                    move || {
+                        if idle_gen.get() == gen
+                            && voice_state.get_untracked() == VoiceState::Speaking
+                        {
+                            voice_state.set(VoiceState::Waiting);
+                        }
+                    },
                 )
                 .await;
-                pump_live.set(false);
+                // A superseded pump must not report its successor as finished.
+                if voice_gen.get() == gen {
+                    pump_live.set(false);
+                }
                 // Hand the mic back — unless a newer pump owns the loop, the
                 // user paused/closed, or a mid-stream mute leaves the turn-end
                 // effect to do it once the model actually finishes.
@@ -2409,7 +2463,11 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
         let release_media = release_media.clone();
         let rec_dest = rec_dest.clone();
         let voice_heard_flag = voice_heard_flag.clone();
+        let rec_discard = rec_discard.clone();
         let start_voice_pump = start_voice_pump.clone();
+        let voice_seg = voice_seg.clone();
+        let voice_feed = voice_feed.clone();
+        let pump_live = pump_live.clone();
         UnsyncCallback::new(move |dest: RecordDest| {
             let media_recorder = media_recorder.clone();
             let media_stream = media_stream.clone();
@@ -2421,7 +2479,11 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
             let release_media = release_media.clone();
             let rec_dest = rec_dest.clone();
             let voice_heard_flag = voice_heard_flag.clone();
+            let rec_discard = rec_discard.clone();
             let start_voice_pump = start_voice_pump.clone();
+            let voice_seg = voice_seg.clone();
+            let voice_feed = voice_feed.clone();
+            let pump_live = pump_live.clone();
             spawn_local(async move {
                 rec_dest.set(dest);
                 voice_heard_flag.set(false);
@@ -2432,7 +2494,11 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                     RecordDest::Composer => stt_error.set(Some(msg.to_string())),
                     RecordDest::Voice => {
                         voice_error.set(Some(msg.to_string()));
-                        voice_state.set(VoiceState::Paused);
+                        if voice_interject.get_untracked() {
+                            end_voice_take.run(());
+                        } else {
+                            voice_state.set(VoiceState::Paused);
+                        }
                     }
                 };
                 stt_error.set(None);
@@ -2498,9 +2564,17 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                     let release_media = release_media.clone();
                     let recorder_for_mime = recorder.clone();
                     let voice_heard_flag = voice_heard_flag.clone();
+                    let rec_discard = rec_discard.clone();
                     let start_voice_pump = start_voice_pump.clone();
+                    let voice_seg = voice_seg.clone();
+                    let voice_feed = voice_feed.clone();
+                    let pump_live = pump_live.clone();
                     Closure::wrap(Box::new(move || {
                         (*release_media)();
+                        if rec_discard.replace(false) {
+                            rec_chunks.borrow_mut().clear();
+                            return;
+                        }
                         let parts = js_sys::Array::new();
                         let mime = {
                             let chunks = rec_chunks.borrow();
@@ -2515,10 +2589,10 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                         };
                         rec_chunks.borrow_mut().clear();
                         // A take error before the POST ends the composer spinner
-                        // or drops the voice loop back to listening.
+                        // or moves the voice loop on.
                         let bail = move || match dest {
                             RecordDest::Composer => transcribing.set(false),
-                            RecordDest::Voice => arm_listen(),
+                            RecordDest::Voice => end_voice_take.run(()),
                         };
                         if dest == RecordDest::Voice {
                             // The overlay stopped wanting this take (closed or
@@ -2528,9 +2602,9 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                                 return;
                             }
                             // An all-silence take (the hard cap fired without any
-                            // speech): skip the POST entirely, just listen again.
+                            // speech): skip the POST entirely.
                             if !voice_heard_flag.get() {
-                                arm_listen();
+                                end_voice_take.run(());
                                 return;
                             }
                             voice_state.set(VoiceState::Transcribing);
@@ -2543,6 +2617,9 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                             }
                         };
                         let start_voice_pump = start_voice_pump.clone();
+                        let voice_seg = voice_seg.clone();
+                        let voice_feed = voice_feed.clone();
+                        let pump_live = pump_live.clone();
                         spawn_local(async move {
                             let bytes = match JsFuture::from(blob.array_buffer()).await {
                                 Ok(buf) => js_sys::Uint8Array::new(&buf).to_vec(),
@@ -2577,40 +2654,81 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                             let token = auth::resolve_token();
                             let ct = (!upload_mime.is_empty()).then_some(upload_mime.as_str());
                             let request_id = fresh_uuid();
-                            match transcribe_with_retry(
+                            let transcript = transcribe_with_retry(
                                 token.as_deref(),
                                 &request_id,
                                 &upload_bytes,
                                 ct,
                             )
-                            .await
+                            .await;
+                            // Closed, paused, or cancelled while transcribing:
+                            // nobody wants this take any more.
+                            if dest == RecordDest::Voice
+                                && voice_state.get_untracked() != VoiceState::Transcribing
                             {
+                                return;
+                            }
+                            match transcript {
                                 Ok(t) => {
                                     let text = t.text.trim().to_string();
                                     match dest {
                                         RecordDest::Composer => {
-                                            if !text.is_empty() {
-                                                draft.update(|d| {
-                                                    if !d.is_empty()
-                                                        && !d.ends_with(char::is_whitespace)
-                                                    {
-                                                        d.push(' ');
-                                                    }
-                                                    d.push_str(&text);
-                                                });
-                                            }
+                                            append_to_draft(draft, &text);
                                             transcribing.set(false);
                                         }
                                         RecordDest::Voice => {
-                                            // Nothing intelligible → listen again.
+                                            // Nothing intelligible → move on.
                                             if text.is_empty() {
-                                                arm_listen();
+                                                end_voice_take.run(());
                                                 return;
                                             }
                                             voice_heard.set(text.clone());
                                             voice_error.set(None);
-                                            conversation_mode.set(true);
-                                            if send_turn.run(text) {
+                                            // While a turn runs, `send_turn` queues
+                                            // into it, and declines in the short
+                                            // gaps where the turn has no command
+                                            // channel. Wait those out (~5 s).
+                                            let mut sent = false;
+                                            for attempt in 0..25 {
+                                                if attempt > 0 {
+                                                    sleep_ms(200).await;
+                                                    if voice_state.get_untracked()
+                                                        != VoiceState::Transcribing
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                                // The interrupted reply finished
+                                                // meanwhile: its tail must not
+                                                // fuse with the new reply.
+                                                if !sending.get_untracked() {
+                                                    voice::flush_speech_feed(
+                                                        &voice_seg,
+                                                        &voice_feed,
+                                                    );
+                                                }
+                                                conversation_mode.set(true);
+                                                if send_turn.run(text.clone()) {
+                                                    sent = true;
+                                                    break;
+                                                }
+                                            }
+                                            if !sent {
+                                                voice_error.set(Some(
+                                                    "could not send that; it is in the message box"
+                                                        .into(),
+                                                ));
+                                                append_to_draft(draft, &text);
+                                                end_voice_take.run(());
+                                            } else if voice_interject.get_untracked()
+                                                && pump_live.get()
+                                                && voice_feed.borrow().is_some()
+                                            {
+                                                // The interrupted reply is still
+                                                // being read: go back to it. The
+                                                // answer follows on the same feed.
+                                                end_voice_take.run(());
+                                            } else {
                                                 // Fresh feed + pump for this
                                                 // turn's streamed paragraphs —
                                                 // BEFORE any delta can arrive.
@@ -2618,10 +2736,9 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                                                 // synchronously, so Waiting
                                                 // can't see a premature
                                                 // turn-over.)
+                                                voice_interject.set(false);
                                                 (*start_voice_pump)();
                                                 voice_state.set(VoiceState::Waiting);
-                                            } else {
-                                                arm_listen();
                                             }
                                         }
                                     }
@@ -2633,7 +2750,7 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                                     }
                                     RecordDest::Voice => {
                                         voice_error.set(Some(format!("transcription failed: {e}")));
-                                        arm_listen();
+                                        end_voice_take.run(());
                                     }
                                 },
                             }
@@ -2650,6 +2767,7 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
                 }
                 *media_recorder.borrow_mut() = Some(recorder);
                 *media_stream.borrow_mut() = Some(stream.clone());
+                rec_discard.set(false);
                 recording.set(true);
                 // 6. Arm the voice-activity auto-stop (best-effort; the manual stop
                 //    and a hard time cap back it up). It fires the same stop path as
@@ -2767,10 +2885,12 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
         let voice_seg = voice_seg.clone();
         let voice_muted = voice_muted.clone();
         move || {
+            voice_interject.set(false);
             voice_muted.set(true);
             voice_feed.borrow_mut().take();
             voice_seg.borrow_mut().reset();
             voice::stop_speech(&playback);
+            voice::release_speech(&playback);
         }
     };
     // Close it. `Off` is set FIRST: the recorder's `onstop` and the playback's
@@ -2809,6 +2929,9 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
             }
             VoiceState::Listening | VoiceState::Transcribing => {
                 voice_state.set(VoiceState::Paused);
+                if voice_interject.get_untracked() {
+                    hush_reply();
+                }
                 if recording.get_untracked() {
                     stop_recording.run(());
                 }
@@ -2832,6 +2955,36 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
             }
         })
     };
+    // The Interject button (SOUL §12): hold the reply where it is and take one
+    // utterance from the mic. While the turn runs it is queued like a typed
+    // mid-turn message, so the agent picks it up after its current tool calls;
+    // if the turn is already over it starts the next one. Pressed again during
+    // the take, it cancels and the reply continues.
+    let voice_interject_tap: UnsyncCallback<()> = {
+        let playback = playback.clone();
+        let rec_discard = rec_discard.clone();
+        UnsyncCallback::new(move |(): ()| match voice_state.get_untracked() {
+            VoiceState::Waiting | VoiceState::Speaking => {
+                voice::hold_speech(&playback);
+                voice_error.set(None);
+                voice_level.set(0.0);
+                voice_interject.set(true);
+                voice_state.set(VoiceState::Listening);
+                voice_arm.update(|n| *n += 1);
+            }
+            VoiceState::Listening | VoiceState::Transcribing if voice_interject.get_untracked() => {
+                if recording.get_untracked() {
+                    rec_discard.set(true);
+                    stop_recording.run(());
+                }
+                end_voice_take.run(());
+            }
+            _ => {}
+        })
+    };
+    // Whether something the user said or typed is still waiting for the running
+    // turn to pick it up (the overlay's status line says so).
+    let interjection_pending = Memo::new(move |_| lines.with(|v| v.iter().any(|l| l.queued)));
 
     // The slash-command menu's rows: commands whose name starts with what's typed
     // after the leading `/` (case-insensitive). Non-empty only while the draft is
@@ -4161,12 +4314,15 @@ pub fn ChatPanel(resume: RwSignal<Option<String>>) -> impl IntoView {
             <Show when=move || voice_state.get() != VoiceState::Off fallback=|| ().into_view()>
                 <VoiceOverlay
                     state=voice_state
+                    interjecting=voice_interject
+                    interjection_pending=interjection_pending
                     level=voice_level
                     heard=voice_heard
                     error=voice_error
                     on_close=close_voice
                     on_orb=voice_orb_tap
                     on_toggle_pause=toggle_voice_pause
+                    on_interject=voice_interject_tap
                 />
             </Show>
 
